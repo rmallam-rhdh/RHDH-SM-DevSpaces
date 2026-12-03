@@ -2,9 +2,9 @@
 
 This guide documents the production-grade multi-team onboarding and Role-Based Access Control (RBAC) architecture for Red Hat Developer Hub (RHDH 1.10 / Backstage 1.49.4) in enterprise environments where **Active Directory / LDAP does NOT support nested groups (100% flat AD groups)**.
 
-It answers three core enterprise questions:
+It answers four core enterprise questions:
 1. **100% Flat Active Directory + Local RHDH Umbrella Groups:** How to keep every Active Directory group completely flat (users only, zero AD group nesting) while using a single local RHDH Catalog YAML file (`umbrella-groups.yaml`) to group each team's `-ro` and `-rw` AD groups under a parent team `Group` entity in RHDH.
-2. **Per-Team Read-Only (`-ro`) & Read-Write (`-rw`) Catalog Isolation with Only 2 Global Roles:** How to restrict each team to see **only their own catalog entities** (plus shared platform `Template`, `User`, and `Group` entities) using just 2 reusable roles (`role:default/team-viewer` and `role:default/team-editor`).
+2. **Flexible Catalog Visibility (InnerSource Read-All vs. Team-Restricted Read) with Only 2 Global Roles:** How to either let **everyone logging in discover APIs/Components** (with write restricted strictly to the owning team and per-item `platform.idp/visibility: restricted` opt-in for confidential items) **or** enforce **strict per-team read isolation** using just 2 reusable roles (`role:default/team-viewer` and `role:default/team-editor`) — see **[Step 4](#step-4-configure-rbac-conditional-policiesyaml-set-once--never-edited-when-new-teams-onboard)** and **[Section 6](#6-innersource-discovery-mode-read-all-by-default-team-only-write--opt-in-team-restricted-visibility)**.
 3. **Exact Delta From the Previous Nested-LDAP Design & Repeatable Team Onboarding:** What changes from the nested-AD setup and the exact 3-step workflow when a new application team onboards.
 
 ---
@@ -77,10 +77,17 @@ catalog:
         groups:
           - dn: "OU=Groups,DC=corp,DC=example,DC=com"
             options:
-              # CHANGE 2A: Sync ONLY flat -ro and -rw AD groups (prevents loading all AD groups & avoids parent name collisions)
-              filter: "(&(objectClass=group)(|(cn=rhdh-*-ro)(cn=rhdh-*-rw)(cn=rhdh-platform-admins)))"
+              # CHANGE 2A: Sync ONLY RHDH-users + flat -ro and -rw AD groups (prevents loading all AD groups & avoids parent name collisions)
+              filter: "(&(objectClass=group)(|(cn=RHDH-users)(cn=rhdh-*-ro)(cn=rhdh-*-rw)(cn=rhdh-platform-admins)))"
               paged: true
-              attributes: [distinguishedName, objectGUID, cn, description, member, memberOf]
+              # Drop `memberOf` on flat AD groups so RHDH never builds/walks nested AD group chains
+              attributes: [distinguishedName, objectGUID, cn, description, member]
+            map:
+              rdn: cn
+              name: cn
+              displayName: cn
+              description: description
+              members: member
 
   locations:
     # CHANGE 2B: Add ONE Git URL pointing to umbrella-groups.yaml (which targets ./teams/*.yaml)
@@ -88,6 +95,11 @@ catalog:
       target: https://github.com/rmallam-rhdh/rhdh-platform-gitops/blob/main/golden-path/catalog/umbrella-groups.yaml
       rules:
         - allow: [Location, Group]
+
+permission:
+  rbac:
+    # Cap transitive group depth to prevent deep/cyclic /api/catalog/entities/by-refs storms
+    maxDepth: 1
 ```
 
 ---
@@ -230,10 +242,10 @@ catalog:
           - dn: "OU=Groups,DC=corp,DC=example,DC=com"
             options:
               scope: sub
-              # CRITICAL: Sync ONLY the flat -ro, -rw, and platform-admin AD groups!
+              # CRITICAL: Sync ONLY RHDH-users + the flat -ro, -rw, and platform-admin AD groups!
               # 1. Prevents loading thousands of unrelated corporate AD groups (fixes slow Catalog page loads).
               # 2. Excludes parent umbrella group names so AD never overwrites local umbrella-groups.yaml.
-              filter: "(&(objectClass=group)(|(cn=rhdh-*-ro)(cn=rhdh-*-rw)(cn=rhdh-platform-admins)))"
+              filter: "(&(objectClass=group)(|(cn=RHDH-users)(cn=rhdh-*-ro)(cn=rhdh-*-rw)(cn=rhdh-platform-admins)))"
               paged: true
               attributes:
                 - distinguishedName
@@ -396,6 +408,10 @@ p, role:default/team-editor, kubernetes.clusters.read, read, allow
 p, role:default/team-editor, kubernetes.resources.read, read, allow
 p, role:default/team-editor, argocd.view.read, read, allow
 
+# Portal-wide login group (gives every logged-in user baseline read discovery in Option 4A;
+# omit this single line if using Strict Team-Only Isolation Option 4B!)
+g, group:default/RHDH-users, role:default/team-viewer
+
 # Flat AD Read-Only team groups (auto-rendered from permission.teamGroups.readOnly)
 g, group:default/rhdh-payments-ro, role:default/team-viewer
 g, group:default/rhdh-retail-ro, role:default/team-viewer
@@ -405,9 +421,79 @@ g, group:default/rhdh-payments-rw, role:default/team-editor
 g, group:default/rhdh-retail-rw, role:default/team-editor
 ```
 
+> **Note on Case Sensitivity in `rbac-policies.csv`:** Casbin matches group entity refs **case-sensitively**. Match the exact capitalization of your AD group's `cn` (`group:default/RHDH-users` if `CN=RHDH-users` in AD, or `group:default/rhdh-users` if lowercase).
+
 ---
 
 ### Step 4: Configure `rbac-conditional-policies.yaml` (Set Once — Never Edited When New Teams Onboard)
+
+Choose between **InnerSource Discovery Mode** (everyone logging in discovers non-restricted APIs/Components; only owning team writes; teams can mark confidential items `platform.idp/visibility: restricted` — full details in **[Section 6](#6-innersource-discovery-mode-read-all-by-default-team-only-write--opt-in-team-restricted-visibility)**) or **Strict Team Isolation Mode** (teams only see their own items):
+
+#### Option 4A — InnerSource Discovery + Team-Only Write + Per-Item `restricted` Opt-In *(Recommended)*
+*(Include `(cn=RHDH-users)` in `ldapOrg`'s group filter and `g, group:default/RHDH-users, role:default/team-viewer` in `rbac-policies.csv` so all logged-in users inherit baseline read discovery.)*
+
+```yaml
+---
+# 1. Team Viewer (and RHDH-users): Read ALL items UNLESS marked `platform.idp/visibility: restricted`
+#    (Restricted items remain readable ONLY by their owning team's -ro & -rw groups via IS_ENTITY_OWNER)
+result: CONDITIONAL
+roleEntityRef: role:default/team-viewer
+pluginId: catalog
+resourceType: catalog-entity
+permissionMapping:
+  - read
+conditions:
+  anyOf:
+    - resourceType: catalog-entity
+      rule: IS_ENTITY_OWNER
+      params:
+        claims:
+          - $ownerRefs
+    - not:
+        resourceType: catalog-entity
+        rule: HAS_ANNOTATION
+        params:
+          annotation: platform.idp/visibility
+          value: restricted
+---
+# 2. Team Editor (Read): Same read visibility as Team Viewer
+result: CONDITIONAL
+roleEntityRef: role:default/team-editor
+pluginId: catalog
+resourceType: catalog-entity
+permissionMapping:
+  - read
+conditions:
+  anyOf:
+    - resourceType: catalog-entity
+      rule: IS_ENTITY_OWNER
+      params:
+        claims:
+          - $ownerRefs
+    - not:
+        resourceType: catalog-entity
+        rule: HAS_ANNOTATION
+        params:
+          annotation: platform.idp/visibility
+          value: restricted
+---
+# 3. Team Editor (Write): Update/Refresh & Delete/Unregister ONLY on own team's entities
+result: CONDITIONAL
+roleEntityRef: role:default/team-editor
+pluginId: catalog
+resourceType: catalog-entity
+permissionMapping:
+  - update
+  - delete
+conditions:
+  resourceType: catalog-entity
+  rule: IS_ENTITY_OWNER
+  params:
+    claims:
+      - $ownerRefs
+```
+
+#### Option 4B — Strict Team-Only Read Isolation Mode *(Every Component & API Hidden From Other Teams)*
 
 ```yaml
 ---
@@ -539,6 +625,7 @@ In a single GitOps Pull Request:
    permission:
      teamGroups:
        readOnly:
+         - RHDH-users         # <-- Portal-wide baseline read discovery (Option 4A)
          - rhdh-payments-ro
          - rhdh-retail-ro
          - rhdh-lending-ro   # <-- Added for Lending Read-Only
@@ -586,3 +673,187 @@ In RHDH 1.10 (`@backstage-community/plugin-rbac`), **an unconditional `ALLOW` ru
 2. **Unconditional `catalog-entity` Line in `rbac-policies.csv`:** Confirm `rbac-policies.csv` does **NOT** contain `p, role:default/team-viewer, catalog-entity, read, allow` (or `team-editor`). Static CSV `allow` rules bypass `rbac-conditional-policies.yaml`.
 3. **User Not Logged Out / Re-Logged In After Group Sync:** Because `$ownerRefs` (`ent` array) is minted inside the user's Backstage JWT **at sign-in time**, click **Settings → Sign Out** and sign back in after `umbrella-groups.yaml` is ingested so your JWT includes `group:default/rhdh-payments`.
 4. **Stale Policy in PostgreSQL (`casbin_rule` table):** Check **Administration → RBAC → `team-viewer`** in the RHDH UI to confirm `catalog-entity` is marked as **Conditional** (not a static rule from an older CSV load).
+
+---
+
+## 6. InnerSource Discovery Mode: Read-All by Default, Team-Only Write & Opt-In Team-Restricted Visibility
+
+By default, Section 3 isolates **all** `Component` and `API` entities strictly to their owning team. In many enterprises, you want **everyone logging in to RHDH** to discover shared catalog items (such as `API`s, `System`s, and `Component`s) while still enforcing:
+1. **Write (`update` / `delete`) restricted strictly to the owning team's `-rw` group**, AND
+2. **Team-only `read` isolation whenever required** (either per-entity via an annotation or globally by entity `kind`).
+
+> **CRITICAL RULE STILL APPLIES:** Even in Read-All discovery mode, **never** add static `p, role:default/team-viewer, catalog-entity, read, allow` to `rbac-policies.csv` — static CSV `allow` rules cannot be overridden for restricted/private team items! Keep all `catalog-entity` rules inside `rbac-conditional-policies.yaml`.
+
+### 6.1 Step 1 — Allow All Logged-In Portal Users (`RHDH-users`) to Inherit `team-viewer`
+So that **every** authenticated user (including architects, product managers, or new joiners in `CN=RHDH-users` who are not yet in a team `-ro`/`-rw` group) can browse public catalog items:
+1. Include `(cn=RHDH-users)` in `ldapOrg`'s group filter in `app-config.yaml`:
+   ```yaml
+   filter: "(&(objectClass=group)(|(cn=RHDH-users)(cn=rhdh-*-ro)(cn=rhdh-*-rw)(cn=rhdh-platform-admins)))"
+   ```
+2. Add one role binding to `rbac-policies.csv` (or `permission.teamGroups.readOnly` in `values.yaml`):
+   ```csv
+   g, group:default/RHDH-users, role:default/team-viewer
+   ```
+
+### 6.2 Step 2 — Choose Your Visibility Mode in `rbac-conditional-policies.yaml`
+
+Because `policyFileReload: true` is enabled, swapping between Mode A, Mode B, and strict team isolation hot-reloads in place with **zero pod restarts**.
+
+#### Mode A (Recommended): Open Catalog Discovery + Team-Only Write + Per-Item `restricted` Opt-In
+Every logged-in user can read all `API`, `Component`, `System`, `Domain`, `Resource`, `Template`, `User`, and `Group` entities **unless** the owning team marks an entity `platform.idp/visibility: restricted` in `catalog-info.yaml` (which immediately makes that item **readable only by its owning team's `-ro` and `-rw` groups**):
+
+```yaml
+---
+# 1. Team Viewer (and all RHDH-users):
+#    - Reads ALL non-restricted catalog items across the org (APIs, Components, Systems, Templates)
+#    - Reads `restricted` items ONLY if the user belongs to the owning team ($ownerRefs)
+result: CONDITIONAL
+roleEntityRef: role:default/team-viewer
+pluginId: catalog
+resourceType: catalog-entity
+permissionMapping:
+  - read
+conditions:
+  anyOf:
+    - resourceType: catalog-entity
+      rule: IS_ENTITY_OWNER
+      params:
+        claims:
+          - $ownerRefs
+    - not:
+        resourceType: catalog-entity
+        rule: HAS_ANNOTATION
+        params:
+          annotation: platform.idp/visibility
+          value: restricted
+---
+# 2. Team Editor (Read): Same read visibility as Team Viewer
+result: CONDITIONAL
+roleEntityRef: role:default/team-editor
+pluginId: catalog
+resourceType: catalog-entity
+permissionMapping:
+  - read
+conditions:
+  anyOf:
+    - resourceType: catalog-entity
+      rule: IS_ENTITY_OWNER
+      params:
+        claims:
+          - $ownerRefs
+    - not:
+        resourceType: catalog-entity
+        rule: HAS_ANNOTATION
+        params:
+          annotation: platform.idp/visibility
+          value: restricted
+---
+# 3. Team Editor (Write): Update/Refresh & Delete/Unregister ONLY on own team's entities!
+result: CONDITIONAL
+roleEntityRef: role:default/team-editor
+pluginId: catalog
+resourceType: catalog-entity
+permissionMapping:
+  - update
+  - delete
+conditions:
+  resourceType: catalog-entity
+  rule: IS_ENTITY_OWNER
+  params:
+    claims:
+      - $ownerRefs
+```
+
+**How a team locks any specific `Component` or `API` to team-only read under Mode A:**
+Add one annotation in that repo's `catalog-info.yaml`:
+```yaml
+apiVersion: backstage.io/v1alpha1
+kind: Component # (or kind: API)
+metadata:
+  name: payments-fraud-engine
+  annotations:
+    # Hides this entity from everyone outside `group:default/rhdh-payments` (-ro & -rw)
+    platform.idp/visibility: restricted
+spec:
+  type: service
+  lifecycle: production
+  owner: group:default/rhdh-payments
+```
+
+#### Mode B (Alternative): Team-Private `Component`s by Default + Org-Wide `API` Discovery (`public` Opt-In)
+If you want **`Component`s to remain read-only to their owning team by default**, while **all `API`s, `System`s, and `Domain`s are discoverable by everyone** (and teams can opt individual Components into org-wide visibility with `platform.idp/visibility: public`):
+
+```yaml
+---
+result: CONDITIONAL
+roleEntityRef: role:default/team-viewer # (apply the exact same block to role:default/team-editor `read`)
+pluginId: catalog
+resourceType: catalog-entity
+permissionMapping:
+  - read
+conditions:
+  anyOf:
+    # 1. Own team always sees all of its own Components, APIs, and Resources
+    - resourceType: catalog-entity
+      rule: IS_ENTITY_OWNER
+      params:
+        claims:
+          - $ownerRefs
+    # 2. Everyone logging in can discover APIs, Systems, Domains, Templates, Users, and Groups
+    - resourceType: catalog-entity
+      rule: IS_ENTITY_KIND
+      params:
+        kinds:
+          - API
+          - System
+          - Domain
+          - Template
+          - User
+          - Group
+    # 3. Teams can opt any Component into org-wide read by adding `platform.idp/visibility: public`
+    - resourceType: catalog-entity
+      rule: HAS_ANNOTATION
+      params:
+        annotation: platform.idp/visibility
+        value: public
+```
+
+### 6.3 Effective Access Matrix (Mode A)
+
+| User Persona | Normal `API` / `Component` *(no annotation)* | Restricted `API` / `Component` *(`platform.idp/visibility: restricted`, `owner: rhdh-payments`)* | Golden Path `Template`s |
+| :--- | :--- | :--- | :--- |
+| **General User** (`RHDH-users` only) | **Read** | Hidden | View only |
+| **Other Team (`rhdh-retail-ro` / `-rw`)** | **Read** *(cannot edit/delete)* | Hidden | View (`-ro`) / Execute (`-rw`) |
+| **Owning Team Viewer (`rhdh-payments-ro`)** | **Read** *(cannot edit/delete)* | **Read** *(cannot edit/delete)* | View only |
+| **Owning Team Editor (`rhdh-payments-rw`)** | **Read + Write (`update`/`delete`)** | **Read + Write (`update`/`delete`)** | Execute / Scaffold |
+
+---
+
+## 7. Flat Active Directory Pitfalls & Troubleshooting
+
+### 7.1 `Login failed: unable to resolve user identity` (Flat AD Sibling Groups)
+When all AD groups (`RHDH-users`, `rhdh-platform-admins`, `rhdh-*-ro`, `rhdh-*-rw`) are **flat siblings** (not nested):
+- A user who is **only** a member of `rhdh-platform-admins` (and **not** in `RHDH-users`) will **NOT** be synced if `users.options.filter` only checks `(memberOf=CN=RHDH-users,...)`. Without a Catalog `User` entity, Microsoft Entra ID login fails with `unable to resolve user identity`.
+- **Active Directory caveat:** AD LDAP does **not** support wildcards inside `memberOf=` (e.g. `memberOf=CN=rhdh-*` is invalid in AD) — only exact group DNs work.
+- **Two clean fixes:**
+  1. **Option A (Recommended at scale):** Ensure every RHDH user and platform admin is added to the single flat portal-access group (`RHDH-users`) **in addition** to their flat team/admin group.
+  2. **Option B (Explicit OR in `users.options.filter`):** OR the exact DNs of any flat groups whose members are not in `RHDH-users`:
+     ```ldap
+     (&(objectCategory=person)(objectClass=user)(mail=*)(!(userAccountControl:1.2.840.113556.1.4.803:=2))(|(memberOf=CN=RHDH-users,OU=Groups,DC=corp,DC=example,DC=com)(memberOf=CN=rhdh-platform-admins,OU=Groups,DC=corp,DC=example,DC=com)))
+     ```
+- **Why the `users:` section is mandatory:** Never remove `users:` from `ldapOrg` (unless another provider like `microsoftGraphOrg` syncs `User` entities). Both Microsoft sign-in resolution and User ↔ Group RBAC mapping depend on synced `kind: User` entities.
+- **Sign-in resolver alignment:** When `users.map` uses `name: sAMAccountName` and `email: mail`, configure `auth.providers.microsoft.<env>.signIn.resolvers` with **`emailMatchingUserEntityProfileEmail`** (not `emailLocalPartMatchingUserEntityName`).
+
+### 7.2 Stopping `POST /api/catalog/entities/by-refs` Storms & Pod Freezes
+If RHDH logs show hundreds of `POST /api/catalog/entities/by-refs` (`node-fetch/1.0`) calls per second under one `trace_id` and the pod becomes unresponsive:
+1. **Drop `memberOf` from `groups:`** (both `groups.options.attributes` and `groups.map`) so flat AD groups never create or traverse nested/cyclic AD group chains. Keep `members: member` on `groups:` and `memberOf: memberOf` on `users:`.
+2. **Cap RBAC traversal depth** in `app-config.yaml`:
+   ```yaml
+   permission:
+     rbac:
+       maxDepth: 1
+   ```
+3. **Scope `groups.dn`** directly to the OU holding your RHDH groups (`OU=Groups,DC=corp,DC=example,DC=com`) instead of the forest root.
+
+### 7.3 Stopping `metadata check failed` Warnings on AD Groups
+Backstage enforces strict `metadata.name` validation (`<= 63` characters, `[a-zA-Z0-9-_.]` only — **no spaces** or special characters). If a wildcard group filter (`cn=rhdh-*-ro`) matches AD groups with spaces in their `cn` or names longer than 63 characters, RHDH logs `metadata check failed` on every sync. Keep all matched RHDH AD group `cn` values DNS-safe (`<= 63` chars, no spaces) or narrow the filter.
