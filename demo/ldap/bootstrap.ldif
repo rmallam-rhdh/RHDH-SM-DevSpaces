@@ -1,0 +1,134 @@
+# Seeded after osixia creates dc=acme,dc=demo from LDAP_DOMAIN=acme.demo
+# Group cn values must match Entra security group names.
+
+dn: ou=people,dc=acme,dc=demo
+objectClass: organizationalUnit
+ou: people
+
+dn: ou=groups,dc=acme,dc=demo
+objectClass: organizationalUnit
+ou: groups
+
+# --- people (mail local-part is what you recreate in Entra) ---
+# NOTE: Substitute ${LDAP_DEMO_PASSWORD} with an SSHA hash (`slappasswd -h '{SSHA}'`)
+# via `envsubst '${LDAP_DEMO_PASSWORD}'` at bootstrap time; never commit plaintext passwords.
+
+dn: uid=alice,ou=people,dc=acme,dc=demo
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+cn: Alice Developer
+sn: Developer
+givenName: Alice
+uid: alice
+mail: alice@example.com
+uidNumber: 10001
+gidNumber: 10000
+homeDirectory: /home/alice
+loginShell: /bin/bash
+userPassword: ${LDAP_DEMO_PASSWORD}
+
+dn: uid=bob,ou=people,dc=acme,dc=demo
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+cn: Bob Platform
+sn: Platform
+givenName: Bob
+uid: bob
+mail: bob@example.onmicrosoft.com
+uidNumber: 10002
+gidNumber: 10000
+homeDirectory: /home/bob
+loginShell: /bin/bash
+userPassword: ${LDAP_DEMO_PASSWORD}
+
+dn: uid=carol,ou=people,dc=acme,dc=demo
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+cn: Carol Owner
+sn: Owner
+givenName: Carol
+uid: carol
+mail: carol@example.onmicrosoft.com
+uidNumber: 10003
+gidNumber: 10000
+homeDirectory: /home/carol
+loginShell: /bin/bash
+userPassword: ${LDAP_DEMO_PASSWORD}
+
+# Unonboarded corporate employee (NOT in cn=rhdh-users -> must NOT sync into RHDH Catalog!)
+dn: uid=dave,ou=people,dc=acme,dc=demo
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+cn: Dave Finance
+sn: Finance
+givenName: Dave
+uid: dave
+mail: dave@example.onmicrosoft.com
+uidNumber: 10004
+gidNumber: 10000
+homeDirectory: /home/dave
+loginShell: /bin/bash
+userPassword: ${LDAP_DEMO_PASSWORD}
+
+# --- Standalone Flat Portal Login Group (Assigned ONCE on Entra App + LDAP userFilter) ---
+
+dn: cn=rhdh-users,ou=groups,dc=acme,dc=demo
+objectClass: groupOfNames
+cn: rhdh-users
+description: Flat Developer Hub Portal Login Group (direct user members only; excluded from RHDH Group sync)
+member: uid=alice,ou=people,dc=acme,dc=demo
+member: uid=bob,ou=people,dc=acme,dc=demo
+member: uid=carol,ou=people,dc=acme,dc=demo
+
+# --- groups (create these exact names as Entra security groups) ---
+
+dn: cn=developers,ou=groups,dc=acme,dc=demo
+objectClass: groupOfNames
+cn: developers
+description: Application developers (maps to Entra group developers)
+member: uid=alice,ou=people,dc=acme,dc=demo
+
+dn: cn=platform-team,ou=groups,dc=acme,dc=demo
+objectClass: groupOfNames
+cn: platform-team
+description: Platform engineers (maps to Entra group platform-team)
+member: uid=bob,ou=people,dc=acme,dc=demo
+
+dn: cn=app-owners,ou=groups,dc=acme,dc=demo
+objectClass: groupOfNames
+cn: app-owners
+description: Application owners (maps to Entra group app-owners)
+member: uid=carol,ou=people,dc=acme,dc=demo
+member: uid=alice,ou=people,dc=acme,dc=demo
+
+# --- Multi-team FLAT RBAC groups (100% Flat AD/LDAP — NO nested parent groups in LDAP!) ---
+# Parent umbrella groups (team-payments, team-retail) are declared as local RHDH
+# Catalog Group entities in golden-path/catalog/umbrella-groups.yaml.
+
+dn: cn=team-payments-rw,ou=groups,dc=acme,dc=demo
+objectClass: groupOfNames
+cn: team-payments-rw
+description: Payments Team Read-Write Engineers (Alice)
+member: uid=alice,ou=people,dc=acme,dc=demo
+
+dn: cn=team-payments-ro,ou=groups,dc=acme,dc=demo
+objectClass: groupOfNames
+cn: team-payments-ro
+description: Payments Team Read-Only Viewers (Bob)
+member: uid=bob,ou=people,dc=acme,dc=demo
+
+dn: cn=team-retail-rw,ou=groups,dc=acme,dc=demo
+objectClass: groupOfNames
+cn: team-retail-rw
+description: Retail Team Read-Write Engineers (Carol)
+member: uid=carol,ou=people,dc=acme,dc=demo
+
+dn: cn=team-retail-ro,ou=groups,dc=acme,dc=demo
+objectClass: groupOfNames
+cn: team-retail-ro
+description: Retail Team Read-Only Viewers
+member: uid=carol,ou=people,dc=acme,dc=demo

@@ -1,0 +1,16 @@
+---
+description: Keep customer names out of files and commits
+alwaysApply: true
+---
+
+# No customer names
+
+Never write customer or agency names, project acronyms, or internal customer domains into files, diffs, commit messages, docs, tests, comments, or examples.
+
+Use generic placeholders (`acme`, `customer`, `example.com`, and catalog provider name `apic`).
+
+Before every commit or push, run the sanitization audit against the external blocklist (`~/.gemini/config/skills/client-sanitization-guard/blocklist.txt`):
+
+```bash
+python3 ~/.gemini/config/skills/client-sanitization-guard/scripts/audit_repo.py "$(git rev-parse --show-toplevel)" --history
+```

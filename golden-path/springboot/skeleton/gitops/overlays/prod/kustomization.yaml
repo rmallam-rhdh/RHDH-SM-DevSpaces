@@ -1,0 +1,17 @@
+---
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ${{ values.targetNamespace }}-prod
+resources:
+  - ../../base
+patches:
+  - path: snow-change-annotation.yaml
+  - target:
+      kind: Deployment
+      name: ${{ values.appName }}
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 3
+commonLabels:
+  environment: prod

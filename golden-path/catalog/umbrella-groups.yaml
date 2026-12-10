@@ -1,0 +1,19 @@
+# Git-Defined Umbrella Team Groups Index (`kind: Location`)
+#
+# Registered ONCE under `catalog.locations` in `app-config.yaml` with:
+#   catalog.processingInterval: { seconds: 30 }
+#   rules: [{ allow: [Location, Group] }]
+#
+# Each application team has its own clean file under `./teams/<team>.yaml`.
+# Adding a new team file and listing it under `spec.targets` below updates in RHDH
+# automatically every ~30 seconds with ZERO app-config.yaml edits or pod restarts!
+apiVersion: backstage.io/v1alpha1
+kind: Location
+metadata:
+  name: rhdh-umbrella-groups-index
+  namespace: default
+  description: Master index of Git-defined Umbrella Team Groups (100% Flat AD/LDAP Architecture)
+spec:
+  targets:
+    - ./teams/payments.yaml
+    - ./teams/retail.yaml
